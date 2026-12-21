@@ -1943,3 +1943,143 @@ communication <- function() {
             targets.use = c("T cell", "Macrophage"), signaling = "MHC-II", remove.isolate = FALSE))
     }, 8, 7)
 }
+
+compartment_adjusted_limma <- function(input_dir = ".", output_dir = "results/limma") {
+    library(limma)
+    library(statmod)
+    dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+    rd <- function(f, ...) read.csv(file.path(input_dir, f), check.names = FALSE, ...)
+    out <- function(x, f) write.csv(x, file.path(output_dir, paste0(f, ".csv")), row.names = FALSE)
+    x <- as.matrix(rd("GSE30122_exp.csv", row.names = 1))
+    m <- rd("donor_map.csv")
+    stopifnot(!anyDuplicated(m$geo_accession), setequal(m$geo_accession, colnames(x)), all(is.finite(x)))
+    m <- m[match(colnames(x), m$geo_accession), ]
+    con <- gzfile(file.path(input_dir, "GSE30122_series_matrix.txt.gz"), "rt")
+    hdr <- readLines(con, 150)
+    close(con)
+    fields <- function(key, i = 1) gsub("\"", "", strsplit(hdr[startsWith(hdr, paste0("!Sample_",
+        key, "\t"))][i], "\t")[[1]][-1], fixed = TRUE)
+    idx <- match(m$geo_accession, fields("geo_accession"))
+    stopifnot(all(fields("description", 2)[idx] == m$Array_ID), all(fields("description")[idx] ==
+        paste0(m$Donor_ID, substr(m$Compartment, 1, 1))))
+    m$status <- factor(ifelse(m$group == "Control", "Control", "DKD"), levels = c("Control", "DKD"))
+    m$Compartment <- factor(m$Compartment, levels = c("Glomerular", "Tubulointerstitial"))
+    keep <- m$geo_accession %in% paste0("GSM", 756992:757035)
+    d <- m[keep, ]
+    z <- x[, keep]
+    stopifnot(nrow(d) == 44, !anyDuplicated(d$Array_ID), all(m$Array_ID %in% d$Array_ID), length(unique(d$Donor_ID)) ==
+        35, all(table(d$Donor_ID, d$Compartment) <= 1), all(tapply(as.character(m$status), m$Donor_ID,
+        function(v) length(unique(v)) == 1)))
+    jj <- match(m$Array_ID, d$Array_ID)
+    stopifnot(all(d$Donor_ID[jj] == m$Donor_ID), all(d$Compartment[jj] == m$Compartment), all(m$status[!keep] ==
+        "Control"))
+    out(data.frame(m, Retained = keep, Selected_GSM = d$geo_accession[jj], Max_abs_difference = apply(abs(x -
+        z[, jj]), 2, max)), "sample_audit")
+    write.csv(z, file.path(output_dir, "expression_44.csv"))
+    print(table(d$status, d$Compartment))
+    print(table(table(d$Donor_ID)))
+    lrg <- rd("LRGs_total.csv")$Gene
+    stopifnot(length(unique(lrg)) == 1885)
+    tab <- function(f) {
+        t <- topTable(eBayes(f), coef = "statusDKD", number = Inf, sort.by = "none", adjust.method = "BH")
+        stopifnot(identical(rownames(t), rownames(x)))
+        data.frame(logFC = t$logFC, P = t$P.Value, FDR = t$adj.P.Val, Pass = abs(t$logFC) > 1 &
+            t$adj.P.Val < 0.05)
+    }
+    base <- tab(lmFit(x, model.matrix(~status, m)))
+    design <- model.matrix(~Compartment + status, d)
+    rho <- duplicateCorrelation(z, design, block = d$Donor_ID)$consensus.correlation
+    print(rho)
+    fit <- lmFit(z, design, block = d$Donor_ID, correlation = rho)
+    adj <- tab(fit)
+    full <- data.frame(Gene = rownames(x), LRG = rownames(x) %in% lrg, Original = base, Adjusted = adj,
+        Same_direction = sign(base$logFC) == sign(adj$logFC))
+    full <- full[order(full$Adjusted.P), ]
+    out(full, "all_genes")
+    hits <- full[full$Adjusted.Pass, ]
+    out(data.frame(Gene = hits$Gene, LRG_membership = hits$LRG, log2FC = hits$Adjusted.logFC, P_value = hits$Adjusted.P,
+        BH_adjusted_P = hits$Adjusted.FDR), "GSE30122_compartment_adjusted_DEGs")
+    out(hits[hits$LRG, ], "adjusted_DE_LRGs")
+    out(full[full$LRG & full$Original.Pass, ], "original_DE_LRGs")
+    out(full[full$Gene %in% c("TGFBI", "EVI2A", "HLA-DRA", "CKLF", "HLA-DPB1"), ], "panel_genes")
+    out(data.frame(Genes = nrow(x), Distinct_arrays = nrow(d), Donors = length(unique(d$Donor_ID)),
+        Paired = sum(table(d$Donor_ID) == 2), Consensus_correlation = rho, DEGs = sum(adj$Pass),
+        Up = sum(adj$Pass & adj$logFC > 0), Down = sum(adj$Pass & adj$logFC < 0), DE_LRGs = sum(full$Adjusted.Pass &
+            full$LRG)), "model")
+}
+
+donor_single_cell <- function(annotated_file = "GSE209781_annotated.RData", output_dir = "results/donor_single_cell") {
+    dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+    suppressPackageStartupMessages({
+        library(Matrix)
+        library(SeuratObject)
+        library(edgeR)
+        library(speckle)
+    })
+    stopifnot(packageVersion("speckle") == "1.6.0")
+    out <- function(a, f) write.csv(a, file.path(output_dir, paste0(f, ".csv")), row.names = FALSE)
+    env <- new.env()
+    load(annotated_file, envir = env)
+    scRNA_harmony <- env$scRNA_harmony
+    stopifnot(!is.null(scRNA_harmony))
+    m <- scRNA_harmony@meta.data
+    x <- LayerData(scRNA_harmony, assay = "RNA", layer = "counts")
+    stopifnot(identical(colnames(x), rownames(m)), "doublet.class" %in% names(m), all(m$doublet.class ==
+        "Singlet"), all(x@x >= 0), all(x@x == round(x@x)), all(colSums(x) == m$nCount_RNA), ncol(x) ==
+        31744)
+    don <- factor(m$orig.ident)
+    type <- factor(m$CellType)
+    group <- factor(m$Condition, levels = c("Control", "DKD"))
+    stopifnot(!anyNA(c(don, type, group)), all(rowSums(table(don, group) > 0) == 1), nlevels(type) ==
+        10)
+    ids <- levels(don)
+    cond <- group[match(ids, don)]
+    stopifnot(all(table(cond) == 3))
+    N <- table(don, type)
+    Q <- prop.table(N, 1) * 100
+    out(data.frame(Donor = ids, Group = cond, Total = rowSums(N), as.matrix(unclass(N)), check.names = FALSE),
+        "01_donor_counts")
+    out(data.frame(Donor = ids, Group = cond, Total = rowSums(N), as.matrix(unclass(Q)), check.names = FALSE),
+        "02_donor_pct")
+    res <- speckle::propeller(clusters = type, sample = don, group = group, transform = "logit",
+        robust = TRUE, trend = FALSE)
+    print(res)
+    res <- res[colnames(N), ]
+    C <- colMeans(Q[cond == "Control", ])
+    D <- colMeans(Q[cond == "DKD", ])
+    stopifnot(all.equal(as.numeric(res$PropMean.Control) * 100, as.numeric(C)) == TRUE, all.equal(as.numeric(res$PropMean.DKD) *
+        100, as.numeric(D)) == TRUE)
+    pp <- data.frame(Cell_type = colnames(N), Control_mean_pct = C, DKD_mean_pct = D, Change_pp = D -
+        C, P = res$P.Value, BH_FDR = res$FDR)
+    out(pp[order(pp$P), ], "03_propeller")
+    genes <- c("TGFBI", "EVI2A", "HLA-DRA", "HLA-DPB1", "CKLF")
+    focus <- c("Macrophage", "Injured_PT", "Proximal_Tubule")
+    design <- model.matrix(~cond)
+    targets <- list()
+    for (ct in focus) {
+        w <- type == ct
+        mat <- as.matrix(x[, w] %*% sparse.model.matrix(~0 + don, data = data.frame(don = don[w])))
+        colnames(mat) <- ids
+        stopifnot(all(colSums(mat) == as.numeric(tapply(m$nCount_RNA[w], don[w], sum))), all(N[,
+            ct] > 0))
+        out(data.frame(Gene = rownames(mat), mat), paste0("counts_", ct))
+        y <- DGEList(mat, group = cond)
+        keep <- filterByExpr(y, design = design)
+        y <- calcNormFactors(y[keep, , keep.lib.sizes = FALSE], method = "TMM")
+        y <- estimateDisp(y, design, robust = TRUE)
+        fit <- glmQLFit(y, design, robust = TRUE)
+        test <- glmQLFTest(fit, coef = 2)
+        a <- test$table
+        a <- data.frame(Gene = rownames(a), a, BH_FDR = p.adjust(a$PValue, "BH"))
+        out(a[order(a$PValue), ], paste0("DE_", ct))
+        p <- a[match(genes, a$Gene), ]
+        p$Gene <- genes
+        targets[[ct]] <- data.frame(Cell_type = ct, Genes_tested = nrow(a), p, check.names = FALSE)
+        out(data.frame(Donor = ids, Condition = cond, Cells = N[, ct], Raw_UMIs = colSums(mat),
+            y$samples[, 2:3], t(cpm(y, log = TRUE, prior.count = 2)[intersect(genes, rownames(y)),
+                , drop = FALSE]), check.names = FALSE), paste0("QC_logCPM_", ct))
+    }
+    final <- do.call(rbind, targets)
+    out(final, "04_panel_pseudobulk")
+    print(final[, c("Cell_type", "Gene", "Genes_tested", "logFC", "PValue", "BH_FDR")])
+}
